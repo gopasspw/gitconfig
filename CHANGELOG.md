@@ -13,6 +13,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+## [0.0.6] - 2026-12-13
+
+### Added
+
+- `Configs.NoLocalIncludes` (and `Config.NoIncludes`) to disable `[include]` and
+  `[includeIf]` directive expansion in repository-local and worktree scopes.
+- `Configs.ListSubsectionsFrom(wantSection, scopes...)` to list subsections
+  strictly from specified scopes (e.g., trusted user scopes only).
+- `MaxConfigFileSize` (1 MiB), `ErrReadConfig`, and `ErrInvalidValue` for
+  bounded regular-file reads and write validation.
+
+### Changed
+
+- `Config.Write()` / `flushRaw()` now writes atomically via a `0o600` temporary
+  file in the target directory, refuses to follow symlinks, and tightens
+  permissions to `0o600` on replace.
+- Config and included file reads now verify regular files (`Mode().IsRegular()`)
+  before and after open and bound reads to `MaxConfigFileSize`.
+
+### Fixed
+
+- Validated section, subsection, key, and value inputs in `Set`, `Add`,
+  `SetAll`, and `insertValue`, escaping `\` and `"` in subsection headers to
+  prevent section/key/newline injection.
+- Hardened `matchSubSection` against malformed `[includeIf "..."]` headers
+  without colons or with nil configs.
+- Canonicalized keys in `LoadConfigFromEnv` and ignored malformed env keys
+  without a section separator.
+
 ## [0.0.5] - 2026-10-31
 
 ### Added

@@ -29,6 +29,8 @@
 //   - LocalConfig - Per-repository config name (e.g., .git/config)
 //   - WorktreeConfig - Per-worktree config name (e.g., .git/config.worktree)
 //   - EnvPrefix - Environment variable prefix (defaults to GIT_CONFIG)
+//   - NoLocalIncludes - When true, disables [include] and [includeIf] expansion
+//     in repository-local and worktree scopes during LoadAll
 //
 // Note: For tests users will want to set `NoWrites = true` to avoid overwriting
 // their real configs. `NoWrites` is propagated to the global, local and
@@ -76,6 +78,10 @@
 //	}
 //	for _, key := range cfg.List("remote.") { // prefix filtered
 //		fmt.Println(key)
+//	}
+//	// list subsections strictly from trusted user scopes
+//	for _, sub := range cfg.ListSubsectionsFrom("mounts", "env", "global", "system", "preset") {
+//		fmt.Println(sub)
 //	}
 //
 //	local, ok := cfg.Scope("local") // reach a single scope

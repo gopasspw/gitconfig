@@ -37,6 +37,9 @@ import (
 //     overridden afterwards via Config.NoWrites, e.g. to allow writes to the
 //     local config only. Changing NoWrites after LoadAll does not affect the
 //     already loaded scopes; set Config.NoWrites on the scope instead.
+//   - NoLocalIncludes: If true, disables [include] and [includeIf] directive
+//     expansion when loading the repository-local and worktree config scopes.
+//     It is propagated to the local and worktree Config instances during LoadAll.
 //
 // Usage:
 //
@@ -63,13 +66,14 @@ type Configs struct {
 	env      *Config
 	workdir  string
 
-	Name           string
-	SystemConfig   string
-	GlobalConfig   string
-	LocalConfig    string
-	WorktreeConfig string
-	EnvPrefix      string
-	NoWrites       bool
+	Name            string
+	SystemConfig    string
+	GlobalConfig    string
+	LocalConfig     string
+	WorktreeConfig  string
+	EnvPrefix       string
+	NoWrites        bool
+	NoLocalIncludes bool
 }
 
 // New creates a new Configs instance with default configuration.
@@ -158,7 +162,7 @@ func (cs *Configs) LoadAll(workdir string) *Configs {
 	// load the system config, if any
 	if !isEnvBoolTrue(os.Getenv(cs.EnvPrefix + "_NOSYSTEM")) {
 		sysPath := cs.systemConfigPath()
-		c, err := loadConfigsWithRemoteURLs(sysPath, workdir, remoteURLs)
+		c, err := loadConfigsWithRemoteURLs(sysPath, workdir, remoteURLs, false)
 		if err != nil {
 			debug.V(1).Log("[%s] failed to load system config: %s", cs.Name, err)
 		} else {
@@ -179,7 +183,7 @@ func (cs *Configs) LoadAll(workdir string) *Configs {
 
 	// load the local config, if any
 	if workdir != "" {
-		c, err := loadConfigsWithRemoteURLs(localConfigPath, workdir, remoteURLs)
+		c, err := loadConfigsWithRemoteURLs(localConfigPath, workdir, remoteURLs, cs.NoLocalIncludes)
 		if err != nil {
 			debug.V(1).Log("[%s] failed to load local config from %s: %s", cs.Name, localConfigPath, err)
 			// set the path just in case we want to modify / write to it later
@@ -199,6 +203,7 @@ func (cs *Configs) LoadAll(workdir string) *Configs {
 	cs.env = LoadConfigFromEnv(cs.EnvPrefix)
 
 	cs.applyNoWrites()
+	cs.applyNoLocalIncludes()
 
 	return cs
 }
@@ -206,13 +211,14 @@ func (cs *Configs) LoadAll(workdir string) *Configs {
 func (cs *Configs) loadWorktreeConfigWithRemoteURLs(worktreeConfigPath, workdir string, remoteURLs []string) {
 	if !cs.shouldLoadWorktree(workdir) {
 		cs.worktree = &Config{
-			path: worktreeConfigPath,
+			path:       worktreeConfigPath,
+			NoIncludes: cs.NoLocalIncludes,
 		}
 
 		return
 	}
 
-	c, err := loadConfigsWithRemoteURLs(worktreeConfigPath, workdir, remoteURLs)
+	c, err := loadConfigsWithRemoteURLs(worktreeConfigPath, workdir, remoteURLs, cs.NoLocalIncludes)
 	if err != nil {
 		debug.V(3).Log("[%s] failed to load worktree config from %s: %s", cs.Name, worktreeConfigPath, err)
 		// set the path just in case we want to modify / write to it later
@@ -284,20 +290,30 @@ func (cs *Configs) resolveWorkdirConfigPaths(workdir string) (localPath, worktre
 // scope than the one containing the condition.
 //
 // It returns nil if none of the scopes contains an include directive, since
-// then no hasconfig condition can be present.
+// then no hasconfig condition can be present. When NoLocalIncludes is true,
+// include directives inside local and worktree configs are never expanded.
 func (cs *Configs) collectRemoteURLs(workdir string) []string {
-	paths := make([]string, 0, 6)
+	trustedPaths := make([]string, 0, 4)
 	if !isEnvBoolTrue(os.Getenv(cs.EnvPrefix + "_NOSYSTEM")) {
-		paths = append(paths, cs.systemConfigPath())
+		trustedPaths = append(trustedPaths, cs.systemConfigPath())
 	}
-	paths = append(paths, cs.globalConfigCandidates()...)
+	trustedPaths = append(trustedPaths, cs.globalConfigCandidates()...)
+
+	var localPaths []string
 	if workdir != "" {
 		localPath, worktreePath := cs.resolveWorkdirConfigPaths(workdir)
-		paths = append(paths, localPath, worktreePath)
+		localPaths = []string{localPath, worktreePath}
+	}
+
+	checkPaths := trustedPaths
+	if !cs.NoLocalIncludes {
+		checkPaths = make([]string, 0, len(trustedPaths)+len(localPaths))
+		checkPaths = append(checkPaths, trustedPaths...)
+		checkPaths = append(checkPaths, localPaths...)
 	}
 
 	needed := false
-	for _, p := range paths {
+	for _, p := range checkPaths {
 		c, err := loadConfig(p)
 		if err != nil {
 			continue
@@ -313,7 +329,17 @@ func (cs *Configs) collectRemoteURLs(workdir string) []string {
 	}
 
 	urls := make([]string, 0, 4)
-	for _, p := range paths {
+	for _, p := range trustedPaths {
+		urls = append(urls, collectRemoteURLs(p)...)
+	}
+	for _, p := range localPaths {
+		if cs.NoLocalIncludes {
+			if c, err := loadConfig(p); err == nil {
+				urls = append(urls, remoteURLsFromConfig(c)...)
+			}
+
+			continue
+		}
 		urls = append(urls, collectRemoteURLs(p)...)
 	}
 
@@ -328,6 +354,16 @@ func (cs *Configs) applyNoWrites() {
 	for _, cfg := range []*Config{cs.global, cs.local, cs.worktree} {
 		if cfg != nil {
 			cfg.NoWrites = cs.NoWrites
+		}
+	}
+}
+
+// applyNoLocalIncludes propagates the Configs-level NoLocalIncludes flag to
+// the local and worktree scopes.
+func (cs *Configs) applyNoLocalIncludes() {
+	for _, cfg := range []*Config{cs.local, cs.worktree} {
+		if cfg != nil {
+			cfg.NoIncludes = cs.NoLocalIncludes
 		}
 	}
 }
@@ -364,7 +400,7 @@ func (cs *Configs) loadGlobalConfigsWithRemoteURLs(workdir string, remoteURLs []
 	if !cs.global.IsEmpty() {
 		if p := cs.global.path; p != "" {
 			debug.V(1).Log("[%s] reloading existing global config from %s", cs.Name, p)
-			cfg, err := loadConfigsWithRemoteURLs(p, workdir, remoteURLs)
+			cfg, err := loadConfigsWithRemoteURLs(p, workdir, remoteURLs, false)
 			if err != nil {
 				debug.V(1).Log("[%s] failed to reload global config from %s", cs.Name, p)
 			} else {
@@ -377,7 +413,7 @@ func (cs *Configs) loadGlobalConfigsWithRemoteURLs(workdir string, remoteURLs []
 
 	debug.V(1).Log("[%s] trying to find global configs in %v", cs.Name, locs)
 	for _, p := range locs {
-		cfg, err := loadConfigsWithRemoteURLs(p, workdir, remoteURLs)
+		cfg, err := loadConfigsWithRemoteURLs(p, workdir, remoteURLs, false)
 		if err != nil {
 			debug.V(1).Log("[%s] failed to load global config from %s: %s", cs.Name, p, err)
 
@@ -938,12 +974,35 @@ func (cs *Configs) ListSections() []string {
 // ListSubsections returns a sorted list of all subsections
 // in the given section.
 func (cs *Configs) ListSubsections(wantSection string) []string {
+	return listSubsectionsFromKeys(cs.Keys(), wantSection)
+}
+
+// ListSubsectionsFrom returns a sorted, deduplicated list of all subsections
+// in the given section, restricted strictly to the named scopes.
+// Valid scope names (case-insensitive) match Scope: env, worktree, local,
+// global, system, and preset. Unknown or unloaded scopes are ignored.
+func (cs *Configs) ListSubsectionsFrom(wantSection string, scopes ...string) []string {
+	keys := make([]string, 0, 64)
+	for _, scope := range scopes {
+		cfg, ok := cs.Scope(scope)
+		if !ok {
+			continue
+		}
+		keys = append(keys, cfg.Keys()...)
+	}
+
+	return listSubsectionsFromKeys(keys, wantSection)
+}
+
+func listSubsectionsFromKeys(keys []string, wantSection string) []string {
+	want := strings.ToLower(wantSection)
+
 	// apply extracts the subsection and matches it to the empty string
 	// if it doesn't belong to the section we're looking for. Then the
 	// filter func filters out any empty string.
-	return set.SortedFiltered(set.Apply(cs.Keys(), func(k string) string {
+	return set.SortedFiltered(set.Apply(keys, func(k string) string {
 		section, subsection, _ := splitKey(k)
-		if section != wantSection {
+		if section != want {
 			return ""
 		}
 

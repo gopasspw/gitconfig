@@ -2,6 +2,8 @@ package gitconfig
 
 import (
 	"bufio"
+	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -15,6 +17,9 @@ import (
 
 	"github.com/gopasspw/gopass/pkg/debug"
 )
+
+// MaxConfigFileSize is the maximum number of bytes read from a single config file.
+const MaxConfigFileSize = 1 << 20 // 1 MiB
 
 var (
 	keyValueTpl = "\t%s = %s%s"
@@ -64,6 +69,13 @@ type Config struct {
 	// Note that a Config obtained from Configs inherits the value of
 	// Configs.NoWrites when the configs are loaded.
 	NoWrites bool
+
+	// NoIncludes indicates that [include] and [includeIf] directives were
+	// disabled when loading this config scope.
+	//
+	// Note that local and worktree scopes obtained from Configs inherit the
+	// value of Configs.NoLocalIncludes during LoadAll.
+	NoIncludes bool
 }
 
 // IsEmpty returns true if the config is empty (no configuration loaded).
@@ -516,6 +528,61 @@ func (c *Config) IsSet(key string) bool {
 	return present
 }
 
+func validateKey(key string) error {
+	if strings.ContainsAny(key, "\r\n\x00") {
+		return fmt.Errorf("%w: %q", ErrInvalidKey, key)
+	}
+
+	section, subsection, subkey := splitKey(key)
+	if section == "" || subkey == "" {
+		return fmt.Errorf("%w: %s", ErrInvalidKey, key)
+	}
+
+	if !reValidKey.MatchString(strings.ToLower(section)) || !reValidKey.MatchString(strings.ToLower(subkey)) {
+		return fmt.Errorf("%w: %q", ErrInvalidKey, key)
+	}
+
+	for _, r := range subsection {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("%w: %q", ErrInvalidKey, key)
+		}
+	}
+
+	return nil
+}
+
+func validateValue(value string) error {
+	if strings.ContainsAny(value, "\r\x00") {
+		return fmt.Errorf("%w: contains disallowed control character", ErrInvalidValue)
+	}
+
+	if CompatMode && strings.Contains(value, "\n") {
+		return fmt.Errorf("%w: newline disallowed in CompatMode", ErrInvalidValue)
+	}
+
+	return nil
+}
+
+func escapeSubsection(s string) string {
+	if !strings.ContainsAny(s, `\"`) {
+		return s
+	}
+
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	for i := range len(s) {
+		switch s[i] {
+		case '\\', '"':
+			b.WriteByte('\\')
+			b.WriteByte(s[i])
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+
+	return b.String()
+}
+
 // Set updates or adds a key in the config.
 //
 // Behavior:
@@ -537,9 +604,11 @@ func (c *Config) IsSet(key string) bool {
 //	  log.Fatal(err)
 //	}
 func (c *Config) Set(key, value string) error {
-	section, _, subkey := splitKey(key)
-	if section == "" || subkey == "" {
-		return fmt.Errorf("%w: %s", ErrInvalidKey, key)
+	if err := validateKey(key); err != nil {
+		return err
+	}
+	if err := validateValue(value); err != nil {
+		return err
 	}
 	key = canonicalizeKey(key)
 
@@ -597,9 +666,11 @@ func (c *Config) Set(key, value string) error {
 // Unlike Set, which updates the first value if the key already exists,
 // Add always appends an additional entry for the key.
 func (c *Config) Add(key, value string) error {
-	section, _, subkey := splitKey(key)
-	if section == "" || subkey == "" {
-		return fmt.Errorf("%w: %s", ErrInvalidKey, key)
+	if err := validateKey(key); err != nil {
+		return err
+	}
+	if err := validateValue(value); err != nil {
+		return err
 	}
 	key = canonicalizeKey(key)
 
@@ -636,9 +707,11 @@ func (c *Config) Add(key, value string) error {
 // SetAll replaces all values of a multi-valued key with a single new value
 // (`git config --replace-all`). If the key does not exist yet, it is inserted.
 func (c *Config) SetAll(key, value string) error {
-	section, _, subkey := splitKey(key)
-	if section == "" || subkey == "" {
-		return fmt.Errorf("%w: %s", ErrInvalidKey, key)
+	if err := validateKey(key); err != nil {
+		return err
+	}
+	if err := validateValue(value); err != nil {
+		return err
 	}
 	key = canonicalizeKey(key)
 
@@ -673,9 +746,16 @@ func (c *Config) SetAll(key, value string) error {
 }
 
 func (c *Config) insertValue(key, value string) error {
+	if err := validateKey(key); err != nil {
+		return err
+	}
+	if err := validateValue(value); err != nil {
+		return err
+	}
+
 	debug.V(3).Log("input (%s: %s): \n--------------\n%s\n--------------\n", key, value, strings.Join(strings.Split("- "+c.raw.String(), "\n"), "\n- "))
 
-	wSection, wSubsection, wKey := splitKey(key)
+	wSection, wSubsection, wKey := splitKey(canonicalizeKey(key))
 
 	s := bufio.NewScanner(strings.NewReader(c.raw.String()))
 
@@ -721,7 +801,7 @@ func (c *Config) insertValue(key, value string) error {
 	if !written {
 		sect := fmt.Sprintf("[%s]", wSection)
 		if wSubsection != "" {
-			sect = fmt.Sprintf("[%s \"%s\"]", wSection, wSubsection)
+			sect = fmt.Sprintf("[%s \"%s\"]", wSection, escapeSubsection(wSubsection))
 		}
 		lines = append(lines, sect)
 		lines = append(lines, formatKeyValue(wKey, value, ""))
@@ -897,6 +977,29 @@ func (c *Config) Write() error {
 	return c.flushRaw()
 }
 
+func checkWriteTarget(targetPath string) error {
+	fi, err := os.Lstat(targetPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+
+		return fmt.Errorf("%w: %s: %w", ErrWriteConfig, targetPath, err)
+	}
+
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: refusing to follow symlink %s", ErrWriteConfig, targetPath)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%w: %s is not a regular file", ErrWriteConfig, targetPath)
+	}
+	if fi.Mode().Perm()&0o200 == 0 {
+		return fmt.Errorf("%w: %s: %w", ErrWriteConfig, targetPath, os.ErrPermission)
+	}
+
+	return nil
+}
+
 func (c *Config) flushRaw() error {
 	if c.NoWrites || c.path == "" {
 		debug.V(3).Log("not writing changes to disk (noWrites %t, path %q)", c.NoWrites, c.path)
@@ -904,15 +1007,60 @@ func (c *Config) flushRaw() error {
 		return nil
 	}
 
-	if err := os.MkdirAll(filepath.Dir(c.path), 0o700); err != nil {
-		return fmt.Errorf("%w: %s: %w", ErrCreateConfigDir, filepath.Dir(c.path), err)
+	dir := filepath.Dir(c.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("%w: %s: %w", ErrCreateConfigDir, dir, err)
+	}
+
+	if err := checkWriteTarget(c.path); err != nil {
+		return err
 	}
 
 	debug.V(3).Log("writing config to %s: \n--------------\n%s\n--------------", c.path, c.raw.String())
 
-	if err := os.WriteFile(c.path, []byte(c.raw.String()), 0o600); err != nil {
+	tmp, err := os.CreateTemp(dir, ".gitconfig-*")
+	if err != nil {
 		return fmt.Errorf("%w: %s: %w", ErrWriteConfig, c.path, err)
 	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+
+		return fmt.Errorf("%w: %s: %w", ErrWriteConfig, c.path, err)
+	}
+
+	if _, err := tmp.WriteString(c.raw.String()); err != nil {
+		_ = tmp.Close()
+
+		return fmt.Errorf("%w: %s: %w", ErrWriteConfig, c.path, err)
+	}
+
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+
+		return fmt.Errorf("%w: %s: %w", ErrWriteConfig, c.path, err)
+	}
+
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("%w: %s: %w", ErrWriteConfig, c.path, err)
+	}
+
+	// Re-check target immediately before rename to narrow TOCTOU window.
+	if err := checkWriteTarget(c.path); err != nil {
+		return err
+	}
+
+	if err := os.Rename(tmpName, c.path); err != nil {
+		return fmt.Errorf("%w: %s: %w", ErrWriteConfig, c.path, err)
+	}
+	cleanup = false
 
 	debug.V(1).Log("wrote config to %s", c.path)
 
@@ -1264,7 +1412,7 @@ func resolveGitDir(workdir string) (gitDir, commonDir string) { //nolint:nonamed
 	}
 
 	// .git is a regular file: parse "gitdir: <path>"
-	content, err := os.ReadFile(dotGit)
+	content, err := readRegularFile(dotGit, MaxConfigFileSize)
 	if err != nil {
 		return "", ""
 	}
@@ -1283,7 +1431,7 @@ func resolveGitDir(workdir string) (gitDir, commonDir string) { //nolint:nonamed
 
 func resolveCommonDir(gitDir string) string {
 	commonDirFile := filepath.Join(gitDir, "commondir")
-	data, err := os.ReadFile(commonDirFile)
+	data, err := readRegularFile(commonDirFile, MaxConfigFileSize)
 	if err != nil {
 		return gitDir
 	}
@@ -1305,7 +1453,7 @@ func readGitBranch(workdir string) string {
 	}
 
 	headFile := filepath.Join(gitDir, "HEAD")
-	content, err := os.ReadFile(headFile)
+	content, err := readRegularFile(headFile, MaxConfigFileSize)
 	if err != nil {
 		return ""
 	}
@@ -1396,9 +1544,8 @@ func matchSubSection(subsec, workdir string, c *Config, remoteURLs []string) boo
 	}
 
 	if strings.HasPrefix(subsec, "onbranch:") {
-		p := strings.SplitN(subsec, ":", 2)
-		branchPattern := p[1]
-		if c.branch == "" {
+		_, branchPattern, ok := strings.Cut(subsec, ":")
+		if !ok || branchPattern == "" || c == nil || c.branch == "" {
 			return false
 		}
 
@@ -1635,20 +1782,26 @@ func prefixMatch(path, prefix string, fold bool) bool {
 // This is the main entry point for loading configs with include support.
 // Returns the merged configuration from all included files.
 func loadConfigs(fn, workdir string) (*Config, error) {
-	return loadConfigsWithRemoteURLs(fn, workdir, collectRemoteURLsIfNeeded(fn))
+	return loadConfigsWithRemoteURLs(fn, workdir, collectRemoteURLsIfNeeded(fn), false)
 }
 
 // loadConfigsWithRemoteURLs is like loadConfigs but uses the given remote URLs
 // to evaluate hasconfig:remote.*.url conditional includes. Callers that load
 // multiple config scopes can collect the remote URLs of all scopes first, so
 // that a condition in one scope can match a remote defined in another one.
-func loadConfigsWithRemoteURLs(fn, workdir string, remoteURLs []string) (*Config, error) {
+// When noIncludes is true, [include] and [includeIf] directives are not expanded.
+func loadConfigsWithRemoteURLs(fn, workdir string, remoteURLs []string, noIncludes bool) (*Config, error) {
 	c, err := loadConfig(fn)
 	if err != nil {
 		return nil, err
 	}
 	c.path = fn
 	c.branch = readGitBranch(workdir)
+	c.NoIncludes = noIncludes
+
+	if noIncludes {
+		return c, nil
+	}
 
 	loadedConfigs := map[string]struct{}{
 		fn: {},
@@ -1695,16 +1848,56 @@ func loadConfigsWithRemoteURLs(fn, workdir string, remoteURLs []string) (*Config
 	return c, nil
 }
 
-// loadConfig loads a single config file without processing includes.
-// This is used internally by loadConfigs to load individual files.
-func loadConfig(fn string) (*Config, error) {
+// readRegularFile verifies that fn refers to a regular file (rejecting FIFOs,
+// device nodes, directories, etc.) and reads at most maxBytes from it.
+func readRegularFile(fn string, maxBytes int64) ([]byte, error) {
+	// Stat before Open so opening a FIFO cannot block indefinitely.
+	fi, err := os.Stat(fn)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %s is not a regular file", ErrReadConfig, fn)
+	}
+	if fi.Size() > maxBytes {
+		return nil, fmt.Errorf("%w: %s exceeds maximum size of %d bytes", ErrReadConfig, fn, maxBytes)
+	}
+
 	fh, err := os.Open(fn)
 	if err != nil {
 		return nil, err
 	}
 	defer fh.Close() //nolint:errcheck
 
-	c := ParseConfig(fh)
+	// Re-stat the open file descriptor to guard against TOCTOU swaps.
+	fi, err = fh.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %s is not a regular file", ErrReadConfig, fn)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(fh, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%w: %s exceeds maximum size of %d bytes", ErrReadConfig, fn, maxBytes)
+	}
+
+	return data, nil
+}
+
+// loadConfig loads a single config file without processing includes.
+// This is used internally by loadConfigs to load individual files.
+func loadConfig(fn string) (*Config, error) {
+	data, err := readRegularFile(fn, MaxConfigFileSize)
+	if err != nil {
+		return nil, err
+	}
+
+	c := ParseConfig(bytes.NewReader(data))
 	c.path = fn
 
 	return c, nil
@@ -1713,11 +1906,12 @@ func loadConfig(fn string) (*Config, error) {
 // mergeConfigs merge two configs, using first config as a base config extending it with vars, raw fields from the latter.
 func mergeConfigs(base *Config, extension *Config) *Config {
 	newConfig := Config{
-		path:     base.path,
-		readonly: base.readonly,
-		NoWrites: base.NoWrites,
-		raw:      strings.Builder{},
-		vars:     map[string][]string{},
+		path:       base.path,
+		readonly:   base.readonly,
+		NoWrites:   base.NoWrites,
+		NoIncludes: base.NoIncludes,
+		raw:        strings.Builder{},
+		vars:       map[string][]string{},
 	}
 	newConfig.raw.WriteString(base.raw.String())
 	// Note: We can not append the included config raw to the base config raw, because it will
@@ -1827,6 +2021,9 @@ func LoadConfigFromEnv(envPrefix string) *Config {
 			}
 
 			ck := canonicalizeKey(key)
+			if ck == "" {
+				continue
+			}
 			c.vars[ck] = append(c.vars[ck], value)
 			debug.V(3).Log("added %s from env", ck)
 		}

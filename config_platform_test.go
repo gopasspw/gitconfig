@@ -266,17 +266,17 @@ func TestPlatformSymlinks(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, "Via Symlink", name)
 
-	// Write via symlink should work (Set automatically writes)
+	// Writing through a symlink must be refused to prevent symlink-following attacks.
 	err = cfg.Set("user.email", "symlink@example.com")
-	require.NoError(t, err)
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrWriteConfig)
 
-	// Verify write went through
+	// Verify target file was not modified
 	cfg2, err := LoadConfig(realConfig)
 	require.NoError(t, err)
 
-	email, ok := cfg2.Get("user.email")
-	assert.True(t, ok)
-	assert.Equal(t, "symlink@example.com", email)
+	_, ok = cfg2.Get("user.email")
+	assert.False(t, ok)
 }
 
 // TestPlatformLongPaths tests handling of long file paths.
