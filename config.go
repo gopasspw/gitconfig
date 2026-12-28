@@ -2063,8 +2063,9 @@ func parseConfigParameters(params string, c *Config) {
 				if len(s) > 0 && s[0] == '\'' {
 					s = s[1:]
 				}
-				if strings.HasPrefix(s, `\'`) {
-					token.WriteByte('\'')
+				// git's shell quoting writes ' and ! outside of the quotes, as \' and \!.
+				if strings.HasPrefix(s, `\'`) || strings.HasPrefix(s, `\!`) {
+					token.WriteByte(s[1])
 					s = s[2:]
 				}
 

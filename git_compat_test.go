@@ -401,6 +401,22 @@ func TestGitCompatEnvCanonicalizationAndOverrides(t *testing.T) {
 	assert.Equal(t, "Jane 'Git' Doe", cs.Get("user.name"))
 }
 
+func TestGitCompatConfigParametersQuotedBang(t *testing.T) {
+	// GIT_CONFIG_PARAMETERS as set by `git -c 'alias.st=!git status' -c 'core.note=a!b'`
+	prefix := "GPTEST_PARAMS_BANG"
+	t.Setenv(prefix+"_PARAMETERS", `'alias.st'=''\!'git status' 'core.note=a'\!'b'`)
+
+	c := LoadConfigFromEnv(prefix)
+
+	v, ok := c.Get("alias.st")
+	assert.True(t, ok)
+	assert.Equal(t, "!git status", v)
+
+	v, ok = c.Get("core.note")
+	assert.True(t, ok)
+	assert.Equal(t, "a!b", v)
+}
+
 func TestGitCompatWorkdirAndGitFileDiscovery(t *testing.T) {
 	td := t.TempDir()
 	t.Setenv("GOPASS_HOMEDIR", td)
