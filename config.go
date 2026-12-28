@@ -1549,6 +1549,11 @@ func matchSubSection(subsec, workdir string, c *Config, remoteURLs []string) boo
 			return false
 		}
 
+		// As in git, "foo/" matches all branches below foo.
+		if strings.HasSuffix(branchPattern, "/") {
+			branchPattern += "**"
+		}
+
 		match, err := globMatch(branchPattern, c.branch)
 		if err != nil {
 			debug.V(1).Log("invalid glob pattern in onbranch: %s", err)

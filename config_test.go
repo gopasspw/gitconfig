@@ -1071,3 +1071,29 @@ func TestUnescapeValue(t *testing.T) {
 		})
 	}
 }
+
+func TestConditionalIncludeOnBranchTrailingSlash(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS == "windows" {
+		t.Skip("Skipping test on windows")
+	}
+
+	td := t.TempDir()
+
+	fn := filepath.Join(td, "config")
+	require.NoError(t, os.WriteFile(fn, []byte(`[includeIf "onbranch:feat/"]
+	path = feat.config`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(td, "feat.config"), []byte(`[core]
+	int = 9`), 0o600))
+	require.NoError(t, os.MkdirAll(filepath.Join(td, ".git"), 0o755))
+
+	for branch, included := range map[string]bool{"feat/test": true, "feat/foo/bar": true, "feat": false, "main": false} {
+		require.NoError(t, os.WriteFile(filepath.Join(td, ".git", "HEAD"), []byte("ref: refs/heads/"+branch), 0o644))
+
+		cfg, err := LoadConfigWithWorkdir(fn, td)
+		require.NoError(t, err)
+		_, ok := cfg.Get("core.int")
+		assert.Equal(t, included, ok, "branch %s", branch)
+	}
+}

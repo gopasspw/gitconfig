@@ -179,7 +179,8 @@ Include files based on conditions:
 
 - `gitdir:<pattern>` - Include if git directory matches pattern (case-sensitive)
 - `gitdir/i:<pattern>` - Include if git directory matches pattern (case-insensitive)
-- `onbranch:<pattern>` - Include if operating on a specific branch
+- `onbranch:<pattern>` - Include if operating on a specific branch. A pattern
+  ending in `/` matches all branches below it, e.g. `feat/` matches `feat/foo/bar`
 - `hasconfig:remote.*.url:<pattern>` - Include if any configured remote URL
   matches pattern. The remote URLs of all scopes are considered, so a
   condition may match a remote defined in another config file.
