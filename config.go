@@ -817,14 +817,12 @@ func (c *Config) insertValue(key, value string) error {
 }
 
 // formatKeyValue formats a configuration key-value pair for writing to file.
-// If the value is empty, only the key is written.
+// An empty value is written as "key = ", because a bare key without "=" means
+// true.
 // Values containing special characters or leading/trailing whitespace are
 // escaped and quoted so they round-trip cleanly when parsed back.
 // The comment parameter preserves any trailing comment from the original line.
 func formatKeyValue(key, value, comment string) string {
-	if value == "" {
-		return fmt.Sprintf(keyTpl, key, comment)
-	}
 	if !CompatMode {
 		value = escapeValueForWrite(value)
 	}
@@ -1978,7 +1976,8 @@ func ParseConfig(r io.Reader) *Config {
 		fk = canonicalizeKey(fk)
 		c.vars[fk] = append(c.vars[fk], v)
 		if !hasEqualsBeforeComment(fullLine) {
-			return formatKeyValue(k, "", comment), false
+			// keep bare keys bare
+			return fmt.Sprintf(keyTpl, k, comment), false
 		}
 
 		return formatKeyValue(k, v, comment), false
