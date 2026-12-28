@@ -527,3 +527,25 @@ func TestGitCompatTypedGetters(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, "/etc/gitconfig", pv)
 }
+
+func TestGitCompatEmptyValueSurvivesWrite(t *testing.T) {
+	t.Parallel()
+
+	fn := filepath.Join(t.TempDir(), "config")
+	require.NoError(t, os.WriteFile(fn, []byte("[core]\n\tempty =\n\tbare\n"), 0o600))
+
+	c, err := LoadConfig(fn)
+	require.NoError(t, err)
+	// rewriting the file must not turn `empty =` into the bare key `empty`
+	require.NoError(t, c.Set("core.pager", "less"))
+	require.NoError(t, c.Set("core.other", ""))
+
+	c, err = LoadConfig(fn)
+	require.NoError(t, err)
+
+	for key, want := range map[string]string{"core.empty": "", "core.other": "", "core.bare": "true"} {
+		v, ok := c.Get(key)
+		assert.True(t, ok, key)
+		assert.Equal(t, want, v, key)
+	}
+}
