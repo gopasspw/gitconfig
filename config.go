@@ -1835,6 +1835,8 @@ func loadConfigsWithRemoteURLs(fn, workdir string, remoteURLs []string, noInclud
 		if err != nil {
 			return nil, err
 		}
+		// needed to evaluate onbranch conditions in the included file
+		nc.branch = c.branch
 
 		c = mergeConfigs(c, nc)
 		loadedConfigs[head] = struct{}{}
@@ -1910,6 +1912,7 @@ func mergeConfigs(base *Config, extension *Config) *Config {
 		readonly:   base.readonly,
 		NoWrites:   base.NoWrites,
 		NoIncludes: base.NoIncludes,
+		branch:     base.branch,
 		raw:        strings.Builder{},
 		vars:       map[string][]string{},
 	}
