@@ -98,6 +98,34 @@ func TestConditionalIncludeOnBranch(t *testing.T) {
 	assert.Equal(t, []string{"7", "10"}, vs)
 }
 
+func TestConditionalIncludeOnBranchInIncludedFile(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS == "windows" {
+		t.Skip("Skipping test on windows")
+	}
+
+	td := t.TempDir()
+
+	fn := filepath.Join(td, "config")
+	require.NoError(t, os.WriteFile(fn, []byte(`[include]
+	path = first.config`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(td, "first.config"), []byte(`[includeIf "onbranch:main"]
+	path = second.config`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(td, "second.config"), []byte(`[includeIf "onbranch:main"]
+	path = third.config`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(td, "third.config"), []byte(`[core]
+	int = 8`), 0o600))
+	require.NoError(t, os.MkdirAll(filepath.Join(td, ".git"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(td, ".git", "HEAD"), []byte("ref: refs/heads/main"), 0o644))
+
+	cfg, err := LoadConfigWithWorkdir(fn, td)
+	require.NoError(t, err)
+	v, ok := cfg.Get("core.int")
+	assert.True(t, ok)
+	assert.Equal(t, "8", v)
+}
+
 func TestConditionalIncludeGitDirI(t *testing.T) {
 	t.Parallel()
 
